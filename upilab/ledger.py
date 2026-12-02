@@ -65,6 +65,28 @@ CREATE TABLE IF NOT EXISTS grants (
     revoked INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mandates (
+    id TEXT PRIMARY KEY,
+    umn TEXT NOT NULL,
+    payer_vpa TEXT NOT NULL,
+    payee_vpa TEXT NOT NULL,
+    max_amount INTEGER NOT NULL,
+    frequency TEXT NOT NULL,
+    status TEXT NOT NULL,
+    starts_at REAL NOT NULL,
+    ends_at REAL NOT NULL,
+    purpose TEXT,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mandate_notices (
+    id TEXT PRIMARY KEY,
+    mandate_id TEXT NOT NULL REFERENCES mandates(id),
+    amount INTEGER NOT NULL,
+    debit_after REAL NOT NULL,
+    status TEXT NOT NULL,
+    txn_id TEXT,
+    created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     type TEXT NOT NULL,
@@ -93,7 +115,13 @@ FAILURE_CODES = {
     "GRANT_PAYEE_NOT_ALLOWED": "The payee is not on the grant's allow-list",
     "GRANT_PER_TXN_LIMIT": "Amount exceeds the grant's per-payment limit",
     "GRANT_TOTAL_LIMIT": "Amount would exceed the grant's total budget",
+    "MANDATE_NOT_ACTIVE": "The mandate is paused, revoked, or outside its validity period",
+    "MANDATE_AMOUNT_EXCEEDED": "Debit amount is above the mandate's maximum",
+    "MANDATE_NOTICE_TOO_RECENT": "The pre-debit notice was sent less than 24 hours before the debit",
+    "MANDATE_PERIOD_USED": "The mandate was already debited in this period",
 }
+NOTICE_SECONDS = 24 * 3600
+PERIOD_SECONDS = {"DAILY": 86400, "WEEKLY": 7 * 86400, "MONTHLY": 30 * 86400, "YEARLY": 365 * 86400}
 INJECTABLE = {"INSUFFICIENT_FUNDS", "WRONG_PIN", "BANK_TIMEOUT", "PAYEE_BANK_DOWN"}
 
 
@@ -400,6 +428,111 @@ class Ledger:
         if row["spent"] + amount > row["total_limit"]:
             return "GRANT_TOTAL_LIMIT"
         return None
+
+    # ---- autopay-style mandates ------------------------------------------
+    def create_mandate(self, payer_vpa: str, pin: str, payee_vpa: str, max_amount: int,
+                       frequency: str = "MONTHLY", valid_days: int = 365, purpose: str | None = None) -> dict:
+        """Payer authorises a merchant to debit up to max_amount per period.
+        Frequencies: ONETIME, DAILY, WEEKLY, MONTHLY, YEARLY, AS_PRESENTED."""
+        frequency = frequency.upper()
+        if frequency not in {"ONETIME", "AS_PRESENTED", *PERIOD_SECONDS}:
+            raise ValueError("unsupported frequency")
+        if max_amount <= 0 or valid_days <= 0:
+            raise ValueError("max_amount and valid_days must be positive")
+        row = self._db.execute("SELECT pin_hash FROM vpas WHERE vpa=?", (payer_vpa,)).fetchone()
+        if not row:
+            raise LabError("INVALID_VPA")
+        if _hash_pin(pin) != row["pin_hash"]:
+            raise LabError("WRONG_PIN")
+        self.resolve(payee_vpa)
+        mid, now = self._id("mdt"), self.clock.now()
+        umn = "LAB" + secrets.token_hex(10).upper()
+        with self._tx() as db:
+            db.execute("INSERT INTO mandates VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       (mid, umn, payer_vpa, payee_vpa, max_amount, frequency, "ACTIVE", now,
+                        now + valid_days * 86400, purpose, now))
+            self._event(db, "mandate.created", {"id": mid, "umn": umn, "payer_vpa": payer_vpa,
+                                                "payee_vpa": payee_vpa, "max_amount": max_amount, "frequency": frequency})
+        return self.get_mandate(mid)
+
+    def get_mandate(self, mid: str) -> dict:
+        row = self._db.execute("SELECT * FROM mandates WHERE id=?", (mid,)).fetchone()
+        if not row:
+            raise KeyError(mid)
+        return dict(row)
+
+    def set_mandate_status(self, mid: str, status: str, pin: str) -> dict:
+        """Payer pauses, resumes or revokes. Revocation is final."""
+        m = self.get_mandate(mid)
+        row = self._db.execute("SELECT pin_hash FROM vpas WHERE vpa=?", (m["payer_vpa"],)).fetchone()
+        if _hash_pin(pin) != row["pin_hash"]:
+            raise LabError("WRONG_PIN")
+        allowed = {("ACTIVE", "PAUSED"), ("PAUSED", "ACTIVE"), ("ACTIVE", "REVOKED"), ("PAUSED", "REVOKED")}
+        if (m["status"], status) not in allowed:
+            raise ValueError(f"cannot move mandate from {m['status']} to {status}")
+        with self._tx() as db:
+            db.execute("UPDATE mandates SET status=? WHERE id=?", (status, mid))
+            self._event(db, "mandate." + status.lower(), {"id": mid})
+        return self.get_mandate(mid)
+
+    def notify_debit(self, mid: str, amount: int) -> dict:
+        """Merchant sends the pre-debit notice. The debit may run 24 hours later."""
+        m = self.get_mandate(mid)
+        if amount <= 0:
+            raise ValueError("amount must be positive")
+        nid, now = self._id("ntc"), self.clock.now()
+        with self._tx() as db:
+            db.execute("INSERT INTO mandate_notices VALUES (?,?,?,?,?,?,?)",
+                       (nid, mid, amount, now + NOTICE_SECONDS, "NOTIFIED", None, now))
+            self._event(db, "mandate.notice", {"id": nid, "mandate_id": mid, "amount": amount,
+                                               "payer_vpa": m["payer_vpa"], "debit_after": now + NOTICE_SECONDS})
+        return dict(self._db.execute("SELECT * FROM mandate_notices WHERE id=?", (nid,)).fetchone())
+
+    def execute_debit(self, notice_id: str) -> dict:
+        """Merchant collects against a notice. All mandate rules are checked first."""
+        n = self._db.execute("SELECT * FROM mandate_notices WHERE id=?", (notice_id,)).fetchone()
+        if not n:
+            raise KeyError(notice_id)
+        if n["status"] != "NOTIFIED":
+            raise ValueError(f"notice is {n['status']}")
+        m = self.get_mandate(n["mandate_id"])
+        now = self.clock.now()
+        code = None
+        if m["status"] != "ACTIVE" or not (m["starts_at"] <= now <= m["ends_at"]):
+            code = "MANDATE_NOT_ACTIVE"
+        elif n["amount"] > m["max_amount"]:
+            code = "MANDATE_AMOUNT_EXCEEDED"
+        elif now < n["debit_after"]:
+            code = "MANDATE_NOTICE_TOO_RECENT"
+        else:
+            period = PERIOD_SECONDS.get(m["frequency"])
+            last = self._db.execute(
+                "SELECT p.created_at FROM mandate_notices n JOIN payments p ON p.txn_id=n.txn_id "
+                "WHERE n.mandate_id=? AND p.status='SUCCESS' ORDER BY p.created_at DESC LIMIT 1", (m["id"],)).fetchone()
+            if m["frequency"] == "ONETIME" and last:
+                code = "MANDATE_PERIOD_USED"
+            elif period and last and now - last[0] < period:
+                code = "MANDATE_PERIOD_USED"
+        if code:
+            rec = self._record_failure(m["payer_vpa"], m["payee_vpa"], n["amount"], code, f"mandate:{m['id']}")
+        else:
+            rec = self.pay(m["payer_vpa"], m["payee_vpa"], n["amount"], note=f"mandate:{m['id']}", _skip_pin=True)
+        with self._tx() as db:
+            db.execute("UPDATE mandate_notices SET status=?, txn_id=? WHERE id=?",
+                       ("EXECUTED" if rec["status"] == "SUCCESS" else "FAILED", rec["txn_id"], notice_id))
+            if rec["status"] == "SUCCESS" and m["frequency"] == "ONETIME":
+                db.execute("UPDATE mandates SET status='COMPLETED' WHERE id=?", (m["id"],))
+        return rec
+
+    def _record_failure(self, payer: str, payee: str, amount: int, code: str, note: str) -> dict:
+        rec = {"txn_id": self._id("txn"), "rrn": self._rrn(), "payer_vpa": payer, "payee_vpa": payee,
+               "amount": amount, "status": "FAILED", "failure_code": code, "note": note, "grant_id": None,
+               "idempotency_key": None, "created_at": self.clock.now()}
+        with self._tx() as db:
+            db.execute("INSERT INTO payments VALUES (:txn_id,:rrn,:payer_vpa,:payee_vpa,:amount,:status,"
+                       ":failure_code,:note,:grant_id,:idempotency_key,:created_at)", rec)
+            self._event(db, "payment.failed", {k: rec[k] for k in ("txn_id", "payer_vpa", "payee_vpa", "amount", "failure_code")})
+        return rec
 
     # ---- events -----------------------------------------------------------
     def events(self, after: int = 0, limit: int = 100) -> list[dict]:

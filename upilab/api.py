@@ -73,6 +73,25 @@ class AgentPay(BaseModel):
     note: Optional[str] = None
 
 
+class MandateIn(BaseModel):
+    payer_vpa: str
+    pin: str
+    payee_vpa: str
+    max_amount: int = Field(gt=0)
+    frequency: str = Field("MONTHLY", description="ONETIME, DAILY, WEEKLY, MONTHLY, YEARLY or AS_PRESENTED")
+    valid_days: int = Field(365, gt=0, le=3650)
+    purpose: Optional[str] = None
+
+
+class MandateStatus(BaseModel):
+    status: str = Field(description="ACTIVE, PAUSED or REVOKED")
+    pin: str
+
+
+class Notice(BaseModel):
+    amount: int = Field(gt=0)
+
+
 class Fault(BaseModel):
     vpa: str
     code: str
@@ -223,6 +242,47 @@ def create_app(ledger: Ledger | None = None, seed_demo: bool = True) -> FastAPI:
             return ledger.agent_pay(b.grant_id, b.agent_id, b.payee_vpa, b.amount, b.note, idempotency_key)
         except Exception as e:
             err(e)
+
+    @app.post("/v1/mandates", status_code=201)
+    def mandate(b: MandateIn):
+        try:
+            return ledger.create_mandate(b.payer_vpa, b.pin, b.payee_vpa, b.max_amount, b.frequency, b.valid_days, b.purpose)
+        except Exception as e:
+            err(e)
+
+    @app.get("/v1/mandates/{mid}")
+    def get_mandate(mid: str):
+        try:
+            return ledger.get_mandate(mid)
+        except Exception as e:
+            err(e)
+
+    @app.post("/v1/mandates/{mid}/status")
+    def mandate_status(mid: str, b: MandateStatus):
+        try:
+            return ledger.set_mandate_status(mid, b.status.upper(), b.pin)
+        except Exception as e:
+            err(e)
+
+    @app.post("/v1/mandates/{mid}/notices", status_code=201)
+    def notice(mid: str, b: Notice):
+        try:
+            return ledger.notify_debit(mid, b.amount)
+        except Exception as e:
+            err(e)
+
+    @app.post("/v1/mandate-notices/{nid}/execute")
+    def execute(nid: str):
+        try:
+            return ledger.execute_debit(nid)
+        except Exception as e:
+            err(e)
+
+    @app.post("/v1/clock/advance")
+    def advance(seconds: float = Query(gt=0, le=10 * 365 * 86400)):
+        """Move simulated time forward (for testing expiries, notices and periods)."""
+        ledger.clock.offset += seconds
+        return {"now": ledger.clock.now(), "offset": ledger.clock.offset}
 
     @app.post("/v1/faults")
     def fault(b: Fault):
