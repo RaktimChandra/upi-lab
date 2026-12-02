@@ -9,6 +9,8 @@ pip install upi-lab        # or: docker run -p 8077:8077 ghcr.io/raktimchandra/u
 upilab serve               # dashboard at http://127.0.0.1:8077, API docs at /docs
 ```
 
+**Live demo:** [upi-lab.onrender.com](https://upi-lab.onrender.com). Click *Run agent demo* to watch an agent try to break its budget. It's a shared playground on a free instance, so the first load can take about 30 seconds and data resets when it restarts.
+
 > UPI Lab is a test simulator. It is not affiliated with NPCI, any bank, or any payment gateway, and it never moves real money.
 
 ---
