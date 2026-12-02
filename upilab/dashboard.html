@@ -24,7 +24,7 @@
   button { background:var(--accent); color:#0b0d12; border:0; border-radius:7px; padding:9px 14px; font-weight:600; cursor:pointer; margin:4px 6px 4px 0; }
   button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
   #feed { font-family:var(--mono); font-size:12.5px; max-height:520px; overflow:auto; }
-  .ev { padding:7px 0; border-bottom:1px solid var(--line); display:grid; grid-template-columns: 60px 210px 1fr; gap:10px; }
+  .ev { padding:7px 0; border-bottom:1px solid var(--line); display:grid; grid-template-columns: 92px 190px 1fr; gap:10px; }
   .ev .t { color:var(--muted); }
   .success { color:var(--ok); } .failed { color:var(--bad); }
   .story { color:var(--muted); font-size:13px; margin:8px 0 0; min-height:40px; }
@@ -72,6 +72,9 @@ function describe(e) {
   const d = e.data;
   if (e.type.startsWith("payment") || e.type.startsWith("agent_payment"))
     return `${d.payer_vpa ?? ("grant " + (d.grant_id||"").slice(0,12))} → ${d.payee_vpa} ${rupees(d.amount)}${d.failure_code ? " · " + d.failure_code : ""}`;
+  if (e.type === "account.opened") return `${d.vpa} opened at ${d.bank}`;
+  if (e.type.startsWith("mandate")) return `mandate ${(d.mandate_id||d.id||"").slice(0,14)}${d.amount ? " · " + rupees(d.amount) : ""}`;
+  if (e.type.startsWith("collect")) return `collect ${(d.id||"").slice(0,14)}${d.amount ? " · " + rupees(d.amount) : ""}`;
   if (e.type === "grant.created") return `${d.owner_vpa} → agent ${d.agent_id}: ${rupees(d.per_txn_limit)} per payment, ${rupees(d.total_limit)} total`;
   return JSON.stringify(d);
 }
@@ -81,7 +84,7 @@ async function poll() {
   for (const e of evs) {
     after = e.seq;
     const cls = e.type.endsWith("success") ? "success" : e.type.endsWith("failed") ? "failed" : "";
-    const t = new Date(e.at*1000).toLocaleTimeString();
+    const t = new Date(e.at*1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", second:"2-digit"});
     feed.insertAdjacentHTML("afterbegin", `<div class="ev"><span class="t">${t}</span><span class="${cls}">${e.type}</span><span>${describe(e)}</span></div>`);
   }
   if (evs.length) refreshAccounts();
