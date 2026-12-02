@@ -92,6 +92,30 @@ class Notice(BaseModel):
     amount: int = Field(gt=0)
 
 
+class AP2User(BaseModel):
+    vpa: str
+    jwk: dict = Field(description="The user's P-256 public JWK used to sign open Payment Mandates")
+
+
+class AP2Merchant(BaseModel):
+    id: str
+    name: str
+    vpa: str
+    jwk: Optional[dict] = Field(None, description="Merchant key for verifying Checkout JWTs (optional)")
+
+
+class AP2Mandate(BaseModel):
+    presentation: str = Field(description="Open Payment Mandate SD-JWT + closed mandate KB-JWT")
+    checkout_jwt: Optional[str] = None
+
+
+class AP2CheckoutVerify(BaseModel):
+    merchant_id: str
+    user_vpa: str = Field(description="VPA whose registered key signed the open Checkout Mandate")
+    presentation: str
+    checkout_jwt: str = Field(description="The checkout JWT the merchant issued")
+
+
 class Fault(BaseModel):
     vpa: str
     code: str
@@ -283,6 +307,77 @@ def create_app(ledger: Ledger | None = None, seed_demo: bool = True) -> FastAPI:
         """Move simulated time forward (for testing expiries, notices and periods)."""
         ledger.clock.offset += seconds
         return {"now": ledger.clock.now(), "offset": ledger.clock.offset}
+
+    # ---- AP2 v0.2 Payment Mandates settled on UPI -------------------------------
+    from . import ap2 as _ap2
+    cp = _ap2.AP2CredentialProvider(ledger)
+    app.state.ap2 = cp
+
+    @app.get("/v1/ap2/jwks")
+    def ap2_jwks():
+        """Public key of UPI Lab's credential provider, for verifying Payment Receipts."""
+        return {"keys": [{**cp.jwk, "alg": "ES256", "use": "sig", "kid": "upi-lab-cp"}]}
+
+    @app.post("/v1/ap2/users", status_code=201)
+    def ap2_user(b: AP2User):
+        try:
+            cp.register_user(b.vpa, b.jwk)
+            return {"ok": True}
+        except (_ap2.AP2Error, Exception) as e:
+            err(e)
+
+    @app.post("/v1/ap2/merchants", status_code=201)
+    def ap2_merchant(b: AP2Merchant):
+        try:
+            cp.register_merchant(b.id, b.name, b.vpa, b.jwk)
+            return {"ok": True}
+        except Exception as e:
+            err(e)
+
+    @app.post("/v1/ap2/payment-mandates")
+    def ap2_pay(b: AP2Mandate):
+        """Verify a closed AP2 Payment Mandate against its open mandate and settle it on UPI.
+        Always returns a signed Payment Receipt; check claims.status."""
+        return cp.process(b.presentation, b.checkout_jwt)
+
+    @app.post("/v1/ap2/checkout/verify")
+    def ap2_checkout_verify(b: AP2CheckoutVerify):
+        """Merchant side: verify a closed Checkout Mandate against the checkout you issued."""
+        m = cp.merchants.get(b.merchant_id)
+        if not m or not m.jwk:
+            raise HTTPException(404, {"code": "NOT_FOUND", "message": "merchant not registered with a key"})
+        if b.user_vpa not in cp.user_keys:
+            raise HTTPException(404, {"code": "NOT_FOUND", "message": "user key not registered"})
+        verifiers = app.state.__dict__.setdefault("ap2_merchant_verifiers", {})
+        v = verifiers.setdefault(b.merchant_id, _ap2.AP2MerchantVerifier(b.merchant_id, m.jwk, clock=ledger.clock.now))
+        try:
+            out = v.verify(b.presentation, b.checkout_jwt, cp.user_keys[b.user_vpa])
+            return {"valid": True, "transaction_id": out["transaction_id"], "checkout": out["checkout"]}
+        except _ap2.AP2Error as e:
+            return {"valid": False, "error": e.code, "error_description": e.description}
+
+    @app.post("/v1/ap2/demo")
+    def ap2_demo():
+        """Run a complete AP2 flow server-side with fresh keys and return every artifact."""
+        user, agent, merchant = _ap2.Key(), _ap2.Key(), _ap2.Key()
+        cp.register_user("asha@labbank", user.jwk)
+        cp.register_merchant("m-chaipoint", "Chai Point Demo", "chaipoint@labbank", merchant.jwk)
+        now = ledger.clock.now()
+        constraints = [{"type": "payment.allowed_payees", "allowed": [{"id": "m-chaipoint", "name": "Chai Point Demo"}]},
+                       {"type": "payment.amount_range", "currency": "INR", "max": 20_000},
+                       {"type": "payment.budget", "currency": "INR", "max": 30_000}]
+        open_pm = _ap2.issue_open_payment_mandate(user, agent.jwk, constraints, now=now)
+        steps = []
+        for amount in (12_000, 25_000, 15_000, 8_000):
+            checkout = _ap2.merchant_checkout_jwt(merchant, {"order_id": f"demo-{amount}", "total": amount, "currency": "INR"})
+            closed = _ap2.close_payment_mandate(open_pm, agent, transaction_id=_ap2.transaction_id_for(checkout),
+                                                payee={"id": "m-chaipoint", "name": "Chai Point Demo"}, amount=amount,
+                                                currency="INR", payment_instrument={"type": "upi", "vpa": "asha@labbank"},
+                                                now=now)
+            r = cp.process(closed, checkout)
+            steps.append({"amount": amount, "status": r["claims"]["status"], "error": r["claims"].get("error"),
+                          "receipt": r["receipt"]})
+        return {"open_mandate": open_pm, "constraints": constraints, "steps": steps}
 
     @app.post("/v1/faults")
     def fault(b: Fault):

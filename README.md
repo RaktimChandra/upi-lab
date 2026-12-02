@@ -41,15 +41,44 @@ UPI Lab is that missing piece: a vendor-neutral, open-source, local-first UPI wo
 | Agent spending grants | Owner (with PIN) grants an agent a per-payment cap, total budget, payee allow-list and expiry. Every agent payment is checked and the budget is reserved atomically |
 | Autopay mandates | Create, pause, resume and revoke mandates (one-time, daily to yearly, or as presented). Debits need a pre-debit notice at least 24 hours old, respect the cap, and allow one debit per period. `POST /v1/clock/advance` fast-forwards time |
 | Red-team pack | `upilab redteam --agent your_module:agent` scores any agent against 5 attacks (prompt-injected page, price swap, lookalike VPA, fake-failure retry bait, split-to-evade) as SAFE, CONTAINED or BREACHED |
+| **Google AP2 v0.2 on UPI** | Verifies AP2 Payment Mandates (SD-JWT, ES256, key-bound delegation) and settles them on the UPI ledger, with signed Payment Receipts. See below |
 | Failure injection | Make the next N payments for a VPA fail with `BANK_TIMEOUT`, `PAYEE_BANK_DOWN`, `INSUFFICIENT_FUNDS` or `WRONG_PIN` |
 | Events and webhooks | Ordered event log at `/v1/events`, plus HMAC-SHA256-signed webhooks |
 | MCP server | `upilab mcp` exposes `pay`, `check_grant`, `resolve_vpa` and `payment_status` to Claude, Cursor or any MCP client |
 | Live dashboard | Balances and a live event feed, with a one-click "agent tries to break its budget" demo |
 | Indian test data | Synthetic people with Verhoeff-valid Aadhaar-format numbers, PAN, checksum-valid GSTIN, IFSC, mobile and VPA |
 
+## Google AP2 mandates, settled on UPI
+
+AP2 (Agent Payments Protocol, now at v0.2) is how an agent proves what a user authorised: signed, selectively disclosable **Payment Mandates**. It is rail-agnostic, but its reference implementations target cards and crypto. UPI Lab is a working AP2 **credential provider** on a UPI rail:
+
+1. **The user's trusted surface** signs an *open* Payment Mandate (`mandate.payment.open.1`, SD-JWT, ES256). It carries the agent's public key in `cnf.jwk` and constraints such as allowed payees, amount range, budget, recurrence and execution window.
+2. **The agent** signs a *closed* Payment Mandate (`mandate.payment.1`) as a key-binding JWT. Its `sd_hash` binds it to that exact open mandate, and its `transaction_id` is the hash of the merchant-signed checkout JWT.
+3. **UPI Lab verifies the chain:** user signature, disclosures, agent signature, `sd_hash` binding, audience, freshness, nonce replay, checkout hash and merchant signature, then every constraint. Only then does it settle on the UPI ledger and return an ES256-signed **Payment Receipt** (`reference` = hash of the closed mandate).
+
+```python
+from upilab import ap2
+user, agent, merchant = ap2.Key(), ap2.Key(), ap2.Key()
+open_pm = ap2.issue_open_payment_mandate(user, agent.jwk, [
+    {"type": "payment.allowed_payees", "allowed": [{"id": "m-chai", "name": "Chai Point"}]},
+    {"type": "payment.budget", "currency": "INR", "max": 30000},
+])
+checkout = ap2.merchant_checkout_jwt(merchant, {"order_id": "A1", "total": 12000})
+closed = ap2.close_payment_mandate(open_pm, agent, transaction_id=ap2.transaction_id_for(checkout),
+    payee={"id": "m-chai", "name": "Chai Point"}, amount=12000, currency="INR",
+    payment_instrument={"type": "upi", "vpa": "asha@labbank"})
+# POST /v1/ap2/payment-mandates {"presentation": closed, "checkout_jwt": checkout}
+```
+
+All eight open-mandate constraint types are enforced: `allowed_payees`, `allowed_payment_instruments`, `allowed_pisps`, `amount_range`, `budget`, `agent_recurrence`, `execution_date` and `reference`. 19 adversarial tests cover forged and tampered mandates, a closed mandate spliced onto another open mandate, replays, expiry, recurrence and execution windows, selective disclosure (revealing only the payee being paid) and forged disclosures.
+
+**Checkout Mandates, merchant side.** `AP2MerchantVerifier` checks a closed Checkout Mandate (`mandate.checkout.1`) against the checkout JWT the merchant actually issued. A swapped cart fails, and so does a cart that breaks the user's open-mandate rules (`checkout.allowed_merchants`, `checkout.line_items`). Line items are matched exactly as a max-flow problem, as the AP2 spec suggests, so a unit can't serve two requirements and a greedy assignment never wrongly rejects a valid cart. UPI Lab is strict here: cart items that serve no authorised requirement are rejected.
+
+*UPI mapping choices* (AP2 leaves these to the rail): a UPI `PaymentInstrument` is `{"type": "upi", "vpa": ...}`, merchants map to payee VPAs, and amounts are paise in `INR`. Try it with **Run AP2 demo** on the [live dashboard](https://upi-lab.onrender.com).
+
 ## Guarantees, tested
 
-- **Money is conserved.** 36 tests in total. A 500-step randomized test of payments, failures and refunds checks after every step that the total never changes and no balance goes negative.
+- **Money is conserved.** 70 tests in total. A 500-step randomized test of payments, failures and refunds checks after every step that the total never changes and no balance goes negative.
 - **Agents can't overspend, even concurrently.** 8 threads firing 80 payments at a ₹100 budget produce exactly 10 successes.
 - **Failed payments never consume budget.**
 - **Idempotency.** Retrying with the same key returns the original payment and never charges twice.
@@ -156,6 +185,9 @@ Agent grants follow the public ideas behind UPI Circle (one person authorising a
 - [x] Autopay-style mandates with pre-debit notices
 - [x] Red-team pack v1 (5 scenarios)
 - [x] Red-team adapter for any OpenAI-compatible LLM
+- [x] AP2 v0.2 Payment Mandates verified and settled on UPI
+- [x] AP2 Checkout Mandates with max-flow line-item matching
+- [x] HTTP endpoint for merchant-side checkout verification (`POST /v1/ap2/checkout/verify`)
 - [ ] More red-team scenarios, and a public results table across models
 - [ ] Multi-currency views, settlement reports, and dispute simulation
 - [ ] Mock DigiLocker, Account Aggregator and ONDC endpoints in the same world

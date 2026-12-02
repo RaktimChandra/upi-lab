@@ -52,6 +52,12 @@
       <button class="ghost" onclick="pay()">Asha pays Ravi ₹50</button>
       <p class="story" id="story"></p>
     </section>
+    <section style="margin-top:20px">
+      <h2>Google AP2 mandates on UPI</h2>
+      <div>Asha signs an AP2 v0.2 open Payment Mandate (SD-JWT): Chai Point only, ₹200 max per payment, ₹300 budget. Her agent signs a closed mandate for each order, and UPI Lab verifies the whole chain before settling.</div>
+      <button onclick="ap2Demo()">Run AP2 demo</button>
+      <p class="story" id="ap2story"></p>
+    </section>
   </div>
   <section>
     <h2>Live event feed</h2>
@@ -110,6 +116,13 @@ async function agentDemo() {
     s.innerHTML = out.join("<br>");
     await new Promise(r => setTimeout(r, 500));
   }
+}
+async function ap2Demo() {
+  const s = document.getElementById("ap2story");
+  s.textContent = "Signing mandates…";
+  const d = await post("/v1/ap2/demo", {});
+  s.innerHTML = d.steps.map(x => `Agent pays ${rupees(x.amount)}: <b class="${x.status==='Success'?'success':'failed'}">${x.status}${x.error? " ("+x.error+")":""}</b>`).join("<br>")
+    + `<br><span style="font-size:12px">Each result is an ES256-signed Payment Receipt; verify with <a href="/v1/ap2/jwks">/v1/ap2/jwks</a>.</span>`;
 }
 refreshAccounts(); poll(); setInterval(poll, 1000);
 </script>

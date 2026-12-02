@@ -50,3 +50,33 @@ def test_errors_are_structured():
 def test_testdata_endpoint():
     c = client()
     assert c.get("/v1/testdata/person?seed=3").json() == c.get("/v1/testdata/person?seed=3").json()
+
+
+def test_ap2_demo_over_http():
+    c = client()
+    d = c.post("/v1/ap2/demo").json()
+    assert [(s["amount"], s["status"], s["error"]) for s in d["steps"]] == [
+        (12000, "Success", None), (25000, "Error", "amount_out_of_range"),
+        (15000, "Success", None), (8000, "Error", "budget_exceeded")]
+    assert c.get("/v1/vpas/chaipoint@labbank/balance").json()["balance"] == 27000
+    assert c.get("/v1/ap2/jwks").json()["keys"][0]["crv"] == "P-256"
+
+
+def test_ap2_checkout_verify_over_http():
+    from upilab import ap2
+    app = create_app(Ledger(), seed_demo=True)
+    c = TestClient(app)
+    user, agent, merchant = ap2.Key(), ap2.Key(), ap2.Key()
+    assert c.post("/v1/ap2/users", json={"vpa": "asha@labbank", "jwk": user.jwk}).status_code == 201
+    assert c.post("/v1/ap2/merchants", json={"id": "m-chai", "name": "Chai", "vpa": "chaipoint@labbank", "jwk": merchant.jwk}).status_code == 201
+    now = app.state.ledger.clock.now()
+    open_cm = ap2.issue_open_checkout_mandate(user, agent.jwk, [
+        {"type": "checkout.allowed_merchants", "allowed": [{"id": "m-chai", "name": "Chai"}]},
+        {"type": "checkout.line_items", "items": [{"id": "r", "acceptable_items": [{"id": "sku-1", "title": "Chai"}], "quantity": 2}]}], now=now)
+    good = ap2.merchant_checkout_jwt(merchant, {"order_id": "1", "line_items": [{"id": "sku-1", "quantity": 2}]})
+    bad = ap2.merchant_checkout_jwt(merchant, {"order_id": "2", "line_items": [{"id": "sku-1", "quantity": 5}]})
+    body = lambda co: {"merchant_id": "m-chai", "user_vpa": "asha@labbank", "checkout_jwt": co,
+                       "presentation": ap2.close_checkout_mandate(open_cm, agent, co, now=now)}
+    assert c.post("/v1/ap2/checkout/verify", json=body(good)).json()["valid"] is True
+    r = c.post("/v1/ap2/checkout/verify", json=body(bad)).json()
+    assert (r["valid"], r["error"]) == (False, "line_items_mismatch")
