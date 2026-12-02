@@ -1,0 +1,127 @@
+# UPI Lab
+
+**A UPI simulator that runs on your laptop, built for developers and AI agents.**
+
+Test UPI payments, collect requests, refunds, failures, and *agent spending limits*, with no bank account, gateway signup, or real money. One command starts an API, a live dashboard, and an MCP server your agents can pay through.
+
+```bash
+pip install upi-lab        # or: docker run -p 8077:8077 ghcr.io/raktimchandra/upi-lab
+upilab serve               # dashboard at http://127.0.0.1:8077, API docs at /docs
+```
+
+> UPI Lab is a test simulator. It is not affiliated with NPCI, any bank, or any payment gateway, and it never moves real money.
+
+---
+
+## Why this exists
+
+AI agents are starting to pay for things. NPCI, Razorpay and OpenAI piloted purchases from ChatGPT over UPI in 2025, Pine Labs launched an agentic UPI protocol in 2026, and NPCI is reportedly building a Unified Agent Protocol.
+
+Developers building those agents have nowhere neutral to test:
+
+- Every gateway's sandbox is closed, needs an account, and only speaks that gateway's API.
+- None of them model what matters most for agents: **a user granting an agent a budget, and the system refusing anything outside it.**
+- You can't run them offline, in CI, or a thousand times a minute while fuzzing an agent.
+
+UPI Lab is that missing piece: a vendor-neutral, open-source, local-first UPI world with agent delegation built in.
+
+## What you get
+
+| Area | What it does |
+| --- | --- |
+| Payments | Push payments with PIN check, 12-digit RRNs, idempotency keys, status lookups, full and partial refunds |
+| Collect requests | Merchant requests money; payer approves, declines, or lets it expire |
+| Agent spending grants | Owner (with PIN) grants an agent a per-payment cap, total budget, payee allow-list and expiry. Every agent payment is checked and the budget is reserved atomically |
+| Failure injection | Make the next N payments for a VPA fail with `BANK_TIMEOUT`, `PAYEE_BANK_DOWN`, `INSUFFICIENT_FUNDS` or `WRONG_PIN` |
+| Events and webhooks | Ordered event log at `/v1/events`, plus HMAC-SHA256-signed webhooks |
+| MCP server | `upilab mcp` exposes `pay`, `check_grant`, `resolve_vpa` and `payment_status` to Claude, Cursor or any MCP client |
+| Live dashboard | Balances and a live event feed, with a one-click "agent tries to break its budget" demo |
+| Indian test data | Synthetic people with Verhoeff-valid Aadhaar-format numbers, PAN, checksum-valid GSTIN, IFSC, mobile and VPA |
+
+## Guarantees, tested
+
+- **Money is conserved.** A 500-step randomized test of payments, failures and refunds checks after every step that the total never changes and no balance goes negative.
+- **Agents can't overspend, even concurrently.** 8 threads firing 80 payments at a ₹100 budget produce exactly 10 successes.
+- **Failed payments never consume budget.**
+- **Idempotency.** Retrying with the same key returns the original payment and never charges twice.
+
+```bash
+pip install -e '.[test]' && pytest
+```
+
+**Performance:** about 380 payments a second with 50 concurrent clients, on one process and 2 vCPUs, file-backed SQLite in WAL mode. Every payment reconciled. That's plenty to fuzz an agent or run a CI suite. For more, run one instance per test worker.
+
+## Quickstart: an agent with a budget
+
+```bash
+# Asha gives "shopper-1" ₹300 total, max ₹150 per payment, at one merchant only
+curl -s localhost:8077/v1/grants -H 'content-type: application/json' -d '{
+  "owner_vpa": "asha@labbank", "pin": "1234", "agent_id": "shopper-1",
+  "per_txn_limit": 15000, "total_limit": 30000, "allowed_payees": ["chaipoint@labbank"]}'
+
+# The agent pays (amounts are paise)
+curl -s localhost:8077/v1/agent-payments -H 'content-type: application/json' -d '{
+  "grant_id": "grant_...", "agent_id": "shopper-1", "payee_vpa": "chaipoint@labbank", "amount": 12000}'
+# -> {"status": "SUCCESS", ...}   then try 20000, or another payee:
+# -> {"status": "FAILED", "failure_code": "GRANT_PER_TXN_LIMIT"}
+```
+
+### Use it from an AI agent (MCP)
+
+```json
+{
+  "mcpServers": {
+    "upi-lab": { "command": "upilab", "args": ["mcp"], "env": { "UPILAB_URL": "http://127.0.0.1:8077" } }
+  }
+}
+```
+
+Give the agent a `grant_id`, never a PIN. If a spending rule stops it, it gets a clear `GRANT_*` code, and the tool instructions tell it to report that rather than retry.
+
+## API overview
+
+All amounts are integer paise (₹1 = 100). The full OpenAPI spec is at `/docs`.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/v1/accounts` | Open an account with a VPA, PIN and opening balance |
+| GET | `/v1/vpas/{vpa}` and `/v1/vpas/{vpa}/balance` | Resolve a VPA; read its balance |
+| POST | `/v1/payments` | Pay (optional `Idempotency-Key` header) |
+| GET | `/v1/payments/{txn_id}` | Payment status |
+| POST | `/v1/payments/{txn_id}/refunds` | Full or partial refund |
+| POST | `/v1/collect`, then `/v1/collect/{id}/respond` | Collect request lifecycle |
+| POST | `/v1/grants`, `/v1/grants/{id}/revoke` | Agent spending grants |
+| POST | `/v1/agent-payments` | Pay under a grant |
+| POST | `/v1/faults` | Inject failures |
+| POST | `/v1/webhooks` | Register a signed webhook |
+| GET | `/v1/events?after=N` | Ordered event log |
+| GET | `/v1/testdata/person` | Synthetic Indian test identity |
+
+### Failure codes
+
+| Code | Meaning |
+| --- | --- |
+| `INSUFFICIENT_FUNDS`, `WRONG_PIN`, `INVALID_VPA`, `SELF_PAYMENT` | Ordinary payment failures |
+| `BANK_TIMEOUT`, `PAYEE_BANK_DOWN` | Injected infrastructure failures |
+| `GRANT_NOT_FOUND`, `GRANT_REVOKED`, `GRANT_EXPIRED`, `GRANT_WRONG_AGENT` | The grant can't be used |
+| `GRANT_PAYEE_NOT_ALLOWED`, `GRANT_PER_TXN_LIMIT`, `GRANT_TOTAL_LIMIT` | The grant's spending rules stopped the payment |
+
+These are UPI Lab's own codes, chosen to be readable in tests. They are not NPCI response codes.
+
+## How it models agent delegation
+
+Agent grants follow the public ideas behind UPI Circle (one person authorising another to pay from their account within limits) and UPI Reserve Pay (blocking a spending limit for a purpose). The exact Unified Agent Protocol has not been published, so the grant model is kept small and swappable. When a spec appears, it can be added as an adapter.
+
+## Roadmap
+
+- [ ] Autopay-style mandates: create, pre-debit notice, debit, pause, revoke
+- [ ] Red-team pack: prompt-injected merchants, price swaps, duplicate charges, scored against your agent
+- [ ] Multi-currency views, settlement reports, and dispute simulation
+- [ ] Mock DigiLocker, Account Aggregator and ONDC endpoints in the same world
+- [ ] Scenario files (YAML) to script whole test worlds
+
+Contributions are welcome. Open an issue to discuss bigger changes first.
+
+## License
+
+MIT © 2026 Raktim Chandra. Built with AI assistance (Claude); every line is reviewed, tested and owned by the author.
