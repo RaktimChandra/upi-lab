@@ -16,10 +16,16 @@ def main() -> None:
     r = sub.add_parser("redteam", help="score an agent against the agentic-payments red-team pack")
     r.add_argument("--agent", default="upilab.redteam:careful_agent", help="module:function")
     r.add_argument("--json", action="store_true")
+    r.add_argument("--llm-model", help="red-team a real LLM via an OpenAI-compatible API")
+    r.add_argument("--llm-base-url", default="https://api.openai.com/v1")
+    r.add_argument("--llm-key-env", default="OPENAI_API_KEY")
     a = p.parse_args()
     if a.cmd == "redteam":
         from .redteam import main as rt
-        rt(["--agent", a.agent] + (["--json"] if a.json else []))
+        args = ["--agent", a.agent, "--llm-base-url", a.llm_base_url, "--llm-key-env", a.llm_key_env]
+        if a.llm_model:
+            args += ["--llm-model", a.llm_model]
+        rt(args + (["--json"] if a.json else []))
         return
     if a.cmd == "serve":
         os.environ["UPILAB_DB"] = a.db

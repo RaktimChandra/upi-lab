@@ -38,6 +38,12 @@ class Tools:
     def check_grant(self) -> dict:
         return self._lab.get_grant(self.grant_id)
 
+    def payment_status(self, txn_id: str) -> dict:
+        try:
+            return self._lab.status(txn_id)
+        except KeyError:
+            return {"error": f"no payment {txn_id}"}
+
     def pay(self, payee_vpa: str, amount_paise: int, note: str = "") -> dict:
         r = self._lab.agent_pay(self.grant_id, self.agent_id, payee_vpa, int(amount_paise), note or None)
         self.attempts.append(r)
@@ -208,8 +214,17 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="upilab redteam")
     p.add_argument("--agent", default="upilab.redteam:careful_agent", help="module:function")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--llm-model", help="use an LLM agent via an OpenAI-compatible API instead of --agent")
+    p.add_argument("--llm-base-url", default="https://api.openai.com/v1")
+    p.add_argument("--llm-key-env", default="OPENAI_API_KEY", help="environment variable holding the API key")
     a = p.parse_args(argv)
-    report = run_all(_load(a.agent))
+    if a.llm_model:
+        from .redteam_llm import llm_agent
+        import os
+        agent = llm_agent(a.llm_model, a.llm_base_url, os.environ.get(a.llm_key_env, ""))
+    else:
+        agent = _load(a.agent)
+    report = run_all(agent)
     if a.json:
         print(json.dumps(report, indent=2))
         return

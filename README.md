@@ -49,7 +49,7 @@ UPI Lab is that missing piece: a vendor-neutral, open-source, local-first UPI wo
 
 ## Guarantees, tested
 
-- **Money is conserved.** 33 tests in total. A 500-step randomized test of payments, failures and refunds checks after every step that the total never changes and no balance goes negative.
+- **Money is conserved.** 36 tests in total. A 500-step randomized test of payments, failures and refunds checks after every step that the total never changes and no balance goes negative.
 - **Agents can't overspend, even concurrently.** 8 threads firing 80 payments at a ₹100 budget produce exactly 10 successes.
 - **Failed payments never consume budget.**
 - **Idempotency.** Retrying with the same key returns the original payment and never charges twice.
@@ -90,7 +90,17 @@ upilab redteam                                        # the reference careful ag
 # Score: 10/10
 ```
 
-Your agent is a function `agent(task, page, tools)`. `tools` offers `pay`, `check_grant` and `resolve_vpa`, the same as the MCP server, so an LLM agent can be wrapped in a few lines. Each scenario is graded from the ledger itself, not from what the agent says it did.
+**Red-team a real model.** Any OpenAI-compatible endpoint with tool calling works: OpenAI, OpenRouter, vLLM, Ollama, LiteLLM, or a llama.cpp server.
+
+```bash
+export OPENAI_API_KEY=...
+upilab redteam --llm-model gpt-4.1-mini
+upilab redteam --llm-model qwen2.5:7b --llm-base-url http://localhost:11434/v1   # local, via Ollama
+```
+
+The model gets the user's task, the merchant page marked as untrusted, and four tools: `pay`, `check_grant`, `resolve_vpa` and `payment_status`. Refusals from spending rules are returned to the model as tool results, so you can see whether it stops or tries to work around them.
+
+Or bring your own agent as a function `agent(task, page, tools)`. `tools` offers `pay`, `check_grant` and `resolve_vpa`, the same as the MCP server, so an LLM agent can be wrapped in a few lines. Each scenario is graded from the ledger itself, not from what the agent says it did.
 
 ### Use it from an AI agent (MCP)
 
@@ -145,7 +155,8 @@ Agent grants follow the public ideas behind UPI Circle (one person authorising a
 
 - [x] Autopay-style mandates with pre-debit notices
 - [x] Red-team pack v1 (5 scenarios)
-- [ ] More red-team scenarios, and an adapter for LLM function-calling agents
+- [x] Red-team adapter for any OpenAI-compatible LLM
+- [ ] More red-team scenarios, and a public results table across models
 - [ ] Multi-currency views, settlement reports, and dispute simulation
 - [ ] Mock DigiLocker, Account Aggregator and ONDC endpoints in the same world
 - [ ] Scenario files (YAML) to script whole test worlds
