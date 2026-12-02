@@ -14,6 +14,8 @@ docker build -t upi-lab https://github.com/RaktimChandra/upi-lab.git && docker r
 
 **Live demo:** [upi-lab.onrender.com](https://upi-lab.onrender.com). Click *Run agent demo* to watch an agent try to break its budget. It's a shared playground on a free instance, so the first load can take about 30 seconds and data resets when it restarts.
 
+**Write-up:** [I built a UPI simulator where AI agents can't overspend (Medium)](https://medium.com/@raktimchandra26/i-built-a-upi-simulator-where-ai-agents-cant-overspend-and-a-test-pack-that-tries-to-trick-them-8084d09ac710)
+
 > UPI Lab is a test simulator. It is not affiliated with NPCI, any bank, or any payment gateway, and it never moves real money.
 
 ---
