@@ -5,8 +5,11 @@
 Test UPI payments, collect requests, refunds, failures, and *agent spending limits*, with no bank account, gateway signup, or real money. One command starts an API, a live dashboard, and an MCP server your agents can pay through.
 
 ```bash
-pip install upi-lab        # or: docker run -p 8077:8077 ghcr.io/raktimchandra/upi-lab
-upilab serve               # dashboard at http://127.0.0.1:8077, API docs at /docs
+pip install git+https://github.com/RaktimChandra/upi-lab
+upilab serve     # dashboard at http://127.0.0.1:8077, API docs at /docs
+
+# or with Docker
+docker build -t upi-lab https://github.com/RaktimChandra/upi-lab.git && docker run -p 8077:8077 upi-lab
 ```
 
 **Live demo:** [upi-lab.onrender.com](https://upi-lab.onrender.com). Click *Run agent demo* to watch an agent try to break its budget. It's a shared playground on a free instance, so the first load can take about 30 seconds and data resets when it restarts.
